@@ -1,0 +1,173 @@
+# streamlit_app.py
+import os
+import requests
+from datetime import datetime
+import pandas as pd
+import streamlit as st
+
+# ---------- Config ----------
+# Put your API key in environment variable OWM_API_KEY or paste directly (not recommended)
+OWM_API_KEY = os.getenv("OWM_API_KEY", "")
+
+GEOCODE_URL = "http://api.openweathermap.org/geo/1.0/direct"
+ONECALL_URL = "https://api.openweathermap.org/data/2.5/onecall"
+
+# ---------- Utility functions ----------
+def kelvin_to_celsius(k):
+    return k - 273.15
+
+def format_dt(ts, tz_offset=0):
+    # ts: UNIX timestamp (seconds). tz_offset: seconds.
+    return datetime.utcfromtimestamp(ts + tz_offset).strftime("%Y-%m-%d %H:%M")
+
+@st.cache_data(show_spinner=False)
+def geocode_city(city_name, limit=1):
+    params = {"q": city_name, "limit": limit, "appid": OWM_API_KEY}
+    resp = requests.get(GEOCODE_URL, params=params, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    # returns list of matches; each item has name, lat, lon, country, state (optional)
+    return data
+
+@st.cache_data(show_spinner=False)
+def fetch_weather(lat, lon, units="standard", exclude=None):
+    params = {"lat": lat, "lon": lon, "appid": OWM_API_KEY}
+    if exclude:
+        params["exclude"] = exclude
+    resp = requests.get(ONECALL_URL, params=params, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+# ---------- Streamlit UI ----------
+st.set_page_config(page_title="Weather Forecast App", layout="centered")
+st.title("🌤️ Weather Forecast App")
+st.caption("Enter a city name to see current weather and a 7-day forecast (OpenWeatherMap).")
+
+if not OWM_API_KEY:
+    st.warning("No OpenWeatherMap API key found. Set environment variable OWM_API_KEY or paste your key below.")
+    key_in = st.text_input("Paste OpenWeatherMap API key (will not be saved):", type="password")
+    if key_in:
+        OWM_API_KEY = key_in.strip()
+
+city_input = st.text_input("City name (e.g., Delhi, Kolkata, London):")
+
+col1, col2 = st.columns([3,1])
+with col2:
+    if st.button("Get Weather"):
+        fetch_click = True
+    else:
+        fetch_click = False
+
+# allow pressing Enter in the text box by using st.form
+# but for simplicity above button is used.
+
+if city_input and (fetch_click or not st.session_state.get("first_load", False) == False):
+    try:
+        # Geocode
+        matches = geocode_city(city_input)
+        if not matches:
+            st.error(f"No location found for '{city_input}'. Try a different city or add country (e.g., 'Paris,FR').")
+        else:
+            place = matches[0]
+            name = place.get("name")
+            lat = place.get("lat")
+            lon = place.get("lon")
+            country = place.get("country")
+            state = place.get("state", "")
+
+            st.markdown(f"### {name}{', ' + state if state else ''}, {country}")
+            st.write(f"Coordinates: {lat:.4f}, {lon:.4f}")
+
+            # Fetch weather (current + daily)
+            data = fetch_weather(lat, lon, exclude="minutely,hourly,alerts")
+
+            tz_offset = data.get("timezone_offset", 0)
+
+            # Current weather
+            curr = data.get("current", {})
+            curr_temp_c = kelvin_to_celsius(curr.get("temp")) if curr.get("temp") is not None else None
+            curr_humidity = curr.get("humidity")
+            curr_wind = curr.get("wind_speed")
+            weather = curr.get("weather", [{}])[0]
+            description = weather.get("description", "").title()
+            icon = weather.get("icon")  # e.g., "01d"
+
+            # Display current weather
+            st.subheader("Current Weather")
+            cols = st.columns([1,3])
+            icon_url = f"http://openweathermap.org/img/wn/{icon}@2x.png" if icon else None
+            with cols[0]:
+                if icon_url:
+                    st.image(icon_url, width=100)
+            with cols[1]:
+                if curr_temp_c is not None:
+                    st.metric("Temperature (°C)", f"{curr_temp_c:.1f}")
+                else:
+                    st.write("Temperature: N/A")
+                st.write(f"**{description}**")
+                st.write(f"Humidity: {curr_humidity}%")
+                st.write(f"Wind speed: {curr_wind} m/s")
+                st.write("Last update: " + format_dt(curr.get("dt", 0), tz_offset))
+
+            # 7-day forecast
+            st.subheader("7-Day Forecast")
+            daily = data.get("daily", [])[:7]  # list of up to 7/8 items
+            if not daily:
+                st.info("No daily forecast available.")
+            else:
+                # Build a DataFrame for display and chart
+                rows = []
+                for d in daily:
+                    day = format_dt(d.get("dt", 0), tz_offset).split(" ")[0]
+                    temp_day = kelvin_to_celsius(d.get("temp", {}).get("day")) if d.get("temp") else None
+                    temp_min = kelvin_to_celsius(d.get("temp", {}).get("min")) if d.get("temp") else None
+                    temp_max = kelvin_to_celsius(d.get("temp", {}).get("max")) if d.get("temp") else None
+                    hum = d.get("humidity")
+                    wind = d.get("wind_speed")
+                    w = d.get("weather", [{}])[0]
+                    desc = w.get("description", "").title()
+                    icon_d = w.get("icon")
+                    rows.append({
+                        "date": day,
+                        "temp_day": temp_day,
+                        "temp_min": temp_min,
+                        "temp_max": temp_max,
+                        "humidity": hum,
+                        "wind_m_s": wind,
+                        "description": desc,
+                        "icon": icon_d
+                    })
+                df = pd.DataFrame(rows).set_index("date")
+
+                # Small card-like display for each day
+                for idx, r in df.iterrows():
+                    cols = st.columns([1,4,2])
+                    icon_url = f"http://openweathermap.org/img/wn/{r['icon']}@2x.png" if r['icon'] else None
+                    with cols[0]:
+                        if icon_url:
+                            st.image(icon_url, width=64)
+                    with cols[1]:
+                        st.markdown(f"**{idx}** — {r['description']}")
+                        st.write(f"Day: {r['temp_day']:.1f} °C  |  Min: {r['temp_min']:.1f} °C  |  Max: {r['temp_max']:.1f} °C")
+                    with cols[2]:
+                        st.write(f"Humidity: {r['humidity']}%")
+                        st.write(f"Wind: {r['wind_m_s']} m/s")
+
+                st.markdown("---")
+                # Line chart for temp_day
+                st.subheader("7-day temperature trend (°C)")
+                trend_df = df[["temp_min", "temp_day", "temp_max"]].astype(float)
+                st.line_chart(trend_df)
+
+    except requests.exceptions.HTTPError as http_err:
+        st.error(f"HTTP error: {http_err}")
+    except requests.exceptions.RequestException as req_err:
+        st.error(f"Request error: {req_err}")
+    except Exception as e:
+        st.error(f"Error: {e}")
+
+# mark first_load done
+st.session_state["first_load"] = True
+
+st.markdown("---")
+st.caption("Built with OpenWeatherMap • Tip: for more precise results include country code, e.g., 'Springfield,US'.")
